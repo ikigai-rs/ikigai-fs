@@ -905,16 +905,31 @@ fn is_windows_device_name(name: &str) -> bool {
     }
 }
 
-/// Kept identical in the aggregate description and the Sink action contract.
-/// Whether `name` is the name a `Sink` stages under (`.ikigai-fs-<32 hex>.tmp`): a
-/// write in flight, or one a killed process left unpublished, never a file of the set a
-/// directory lists.
-fn is_staging_name(name: &str) -> bool {
+/// Returns whether one file name matches the staging names that directory listings
+/// omit. A Unix `Sink` uses `.ikigai-fs-` followed by 32 ASCII hex digits and `.tmp`.
+///
+/// Pass just the file name. A path with a directory component returns `false`
+/// even if its final component matches. This checks the spelling alone.
+///
+/// ```
+/// use ikigai_fs::is_staging_name;
+///
+/// assert!(is_staging_name(".ikigai-fs-0123456789abcdef0123456789abcdef.tmp"));
+/// assert!(is_staging_name(".ikigai-fs-0123456789ABCDEF0123456789ABCDEF.tmp"));
+/// assert!(!is_staging_name(".gitignore"));
+/// assert!(!is_staging_name("notes.tmp"));
+/// assert!(!is_staging_name(".ikigai-fs-0123456789abcdef0123456789abcde.tmp"));
+/// assert!(!is_staging_name(".ikigai-fs-0123456789abcdef0123456789abcdeg.tmp"));
+/// assert!(!is_staging_name(".other-0123456789abcdef0123456789abcdef.tmp"));
+/// assert!(!is_staging_name("dir/.ikigai-fs-0123456789abcdef0123456789abcdef.tmp"));
+/// ```
+pub fn is_staging_name(name: &str) -> bool {
     name.strip_prefix(".ikigai-fs-")
         .and_then(|rest| rest.strip_suffix(".tmp"))
         .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Kept identical in the aggregate description and the Sink action contract.
 fn sink_encoding_arg() -> ArgSpec {
     ArgSpec::new("encoding")
         .summary("Sink only: encoding of content; defaults to utf-8.")

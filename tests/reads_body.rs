@@ -196,11 +196,12 @@ fn an_attached_body_streams_to_disk_and_is_not_collected_by_the_kernel() {
         "the kernel collected nothing"
     );
     let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), CHUNKS);
     // Collected first, the root would be empty as every chunk was produced: the Sink is
     // entered only after the producer ends.
     for (i, on_disk) in seen.iter().enumerate() {
         assert!(
-            on_disk.len() == 1 && on_disk[0].ends_with(".tmp"),
+            on_disk.len() == 1 && ikigai_fs::is_staging_name(&on_disk[0]),
             "the staging file is open while chunk {i} is produced: {seen:?}"
         );
     }
