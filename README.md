@@ -154,6 +154,9 @@ the jail and path-ACL checks; alternate encodings (including escaped `/` or
 unreserved bytes) are refused, preserving one URI per file and its cache thread.
 Hosts can call `ikigai_fs::encode_file_path` with a decoded, jail-relative UTF-8
 path and prepend `urn:file:` to obtain that same URI for watcher cache cuts.
+To skip the temporary files that directory listings omit, watchers can first
+call `ikigai_fs::is_staging_name` on the file name alone. A path that includes
+a directory returns `false`.
 
 The jail's rules hold for the listing as for a read. The directory is walked like any
 path (no link, its on-disk spelling, `searches/` refused as not canonical) and needs
@@ -406,6 +409,11 @@ One crate, a `cfg`-gated backend.
   meaning on Windows is refused before that, as a path, on every platform, so a
   Windows backend inherits the rule rather than having to remember it; ci.yml's
   `windows-jail` job builds the crate on `windows-latest` and observes both.
+
+## 0.7.1 (unreleased)
+
+- Expose `ikigai_fs::is_staging_name` so hosts can recognize the temporary
+  names a Unix `Sink` uses during a write. Existing callers need no changes.
 
 ## 0.7.0 (unreleased)
 
