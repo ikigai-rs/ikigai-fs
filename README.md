@@ -50,6 +50,13 @@ request IRI **is** the file's identity, so in the cacheable mode the golden thre
 read hangs from is the one every write to that file cuts. Hard links remain
 distinct names for one file, as they are to the filesystem.
 
+## Read-only mounts
+
+A host can bind `FileEndpoint::new(root).read_only()` with its chosen grammar.
+The endpoint refuses `Sink` and `Delete` even for a root capability, and its
+advertised verbs and action contracts omit them. `Source` and `Exists` still
+require read authority. The default endpoint remains writable.
+
 ## Capability scopes
 
 Carried as `urn:cap:fs:<action>:<path>` scopes, where `<action>` is `read` /
@@ -63,6 +70,16 @@ Carried as `urn:cap:fs:<action>:<path>` scopes, where `<action>` is `read` /
 | `urn:cap:fs:read:/ws` + `urn:cap:fs:read:-/ws/secret` | read `/ws` except `secret` |
 | `urn:cap:fs:read:.` + `urn:cap:fs:read:-secret` | read the whole jail except its `secret` |
 | `urn:cap:fs:read:docs` | read the jail's `docs/` |
+
+To name a path containing a space, use the tagged, percent-encoded spelling:
+`urn:cap:fs:read::encoded:reports/my%20notes.txt`. The tag follows the action's
+colon; a deny places `-` before the tag, as in
+`urn:cap:fs:read:-:encoded:reports/my%20notes.txt`. This also works for write,
+delete, and absolute paths. Encode UTF-8 bytes with `%HH`; encode a literal percent
+as `%25`. Malformed escapes or non-UTF-8 encoded paths grant nothing. The old,
+untagged spelling remains literal: `urn:cap:fs:read:my%20notes.txt` still names
+the file containing the literal characters `%20`. Both spellings use the same
+path matching and deny precedence.
 
 A **relative** scope path names a path **inside the jail**: `docs` is the jail's
 `docs/` and `.` is the jail itself, whatever spelling the host mounted the root
@@ -133,6 +150,10 @@ each member. For example, with saved SPARQL queries in `searches`:
 ```
 source urn:file:searches as=text/uri-list .. ( urn:iki:fn:compose | urn:sparql:select graph=urn:example:graph )
 ```
+
+For a host binding `FileEndpoint` under another prefix, URI lists use the request's
+own prefix. Bind a template ending in `{path}` (for example `urn:host:files:{path}`);
+a URI-list request whose path binding is not a suffix of its target is refused.
 
 `compose` sources each URI as query text, which the next stage runs. A listing of
 `caching.rq` and `rss.rq` becomes `urn:file:searches/caching.rq` and

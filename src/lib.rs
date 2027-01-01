@@ -57,6 +57,10 @@
 //! - `urn:cap:fs:read:/Users/brian/workspace` **+** `urn:cap:fs:read:-/Users/brian/workspace/secret`
 //!   — read the tree *except* `secret`.
 //!
+//! A tagged scope path, such as `urn:cap:fs:read::encoded:my%20notes.txt`,
+//! decodes percent-encoded UTF-8. Put a deny's `-` before the tag. Untagged
+//! paths remain literal, including percent signs. Malformed tagged paths are ignored.
+//!
 //! A scope's path is normalized first (`.`, repeated and trailing `/` dropped).
 //!
 //! A **relative** path names a path *inside the jail*: `urn:cap:fs:read:docs` is the
@@ -317,6 +321,7 @@ pub struct FileEndpoint {
     root: PathBuf,
     cacheable: bool,
     max_write: u64,
+    read_only: bool,
 }
 
 impl FileEndpoint {
@@ -331,7 +336,15 @@ impl FileEndpoint {
             root: root.into(),
             cacheable: false,
             max_write: DEFAULT_MAX_WRITE,
+            read_only: false,
         }
+    }
+
+    /// Refuse writes and deletes regardless of the caller's capability.
+    /// The endpoint description omits those actions and their inputs.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// The most bytes one `Sink` may write under this root ([`DEFAULT_MAX_WRITE`] unless
@@ -398,6 +411,11 @@ impl FileEndpoint {
             return Err(deny("path must use canonical percent-encoding (UTF-8, uppercase hex; unreserved characters and / literal)"));
         }
         let verb = inv.request.verb;
+        if self.read_only && matches!(verb, Verb::Sink | Verb::Delete) {
+            return Err(Error::Denied(
+                format!("read-only mount refuses {verb:?} on `{iri}`").into(),
+            ));
+        }
         let action = cap_action(verb).ok_or_else(|| {
             Error::Endpoint(format!("file endpoint does not support the {verb:?} verb"))
         })?;
@@ -498,16 +516,19 @@ impl FileEndpoint {
         }
         listed.sort();
         if uri_list {
-            let parent = names.join("/");
+            let parent = iri
+                .strip_suffix(&encode_file_path(&names.join("/")))
+                .ok_or_else(|| deny("directory request does not end with its path binding"))?;
+            let path = names.join("/");
             listed = listed
                 .into_iter()
                 .map(|child| {
                     format!(
-                        "urn:file:{}",
-                        encode_file_path(&if parent.is_empty() {
+                        "{parent}{}",
+                        encode_file_path(&if path.is_empty() {
                             child
                         } else {
-                            format!("{parent}/{child}")
+                            format!("{path}/{child}")
                         })
                     )
                 })
@@ -636,7 +657,7 @@ impl Endpoint for FileEndpoint {
     }
 
     fn describe(&self) -> Description {
-        Description::new("file")
+        let mut description = Description::new("file")
             .title("Capability-gated file/store")
             .summary(
                 "Reads and writes files resolved relative to a jailed root. Two layers gate \
@@ -778,7 +799,23 @@ impl Endpoint for FileEndpoint {
                             .binding(),
                     )
                     .output("text/plain;charset=utf-8"),
-            )
+            );
+        if self.read_only {
+            description
+                .verbs
+                .retain(|verb| !matches!(verb, Verb::Sink | Verb::Delete));
+            description
+                .actions
+                .retain(|action| !matches!(action.verb, Verb::Sink | Verb::Delete));
+            description.inputs.retain(|input| {
+                !matches!(
+                    input.name.as_str(),
+                    "content" | "encoding" | "if-match" | "if-none-match"
+                )
+            });
+            description.summary = "Reads files resolved relative to a jailed root. This read-only mount refuses writes and deletes. The capability path-ACL gates reads; directory listings contain the child names the caller may read.".to_string();
+        }
+        description
     }
 }
 
@@ -1338,6 +1375,18 @@ impl Acl {
                 let (rule_allows, dir) = match rest.strip_prefix('-') {
                     Some(d) => (false, d),
                     None => (true, rest),
+                };
+                // The tagged spelling starts with a colon, which cannot be a served
+                // path component. Legacy scope paths continue to be literal.
+                let decoded;
+                let dir = if let Some(encoded) = dir.strip_prefix(":encoded:") {
+                    let Ok(value) = decode_file_path(encoded) else {
+                        continue;
+                    };
+                    decoded = value;
+                    decoded.as_str()
+                } else {
+                    dir
                 };
                 let rule = Rule::map(dir, rule_allows, &roots, jail);
                 // A deny binds the file it names however it is spelled: one spelled
