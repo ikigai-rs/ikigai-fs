@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use futures::executor::block_on;
 use ikigai_core::{
-    ArgRef, AsyncFnEndpoint, Bindings, Capability, Endpoint, Error, Exact, Invocation, Iri, Kernel,
-    ReprType, Representation, Request, Verb,
+    ArgRef, AsyncFnEndpoint, Bindings, Capability, Endpoint, EndpointSpace, Error, Exact,
+    Invocation, Iri, Kernel, ReprType, Representation, Request, UriTemplate, Verb,
 };
 use ikigai_core_for_old_modules as old;
 use ikigai_fs::FileEndpoint;
@@ -655,4 +655,201 @@ fn root_listings_enforce_the_directory_grant_and_filter_children() {
         ));
     }
     assert_eq!(std::fs::read(root.0.join("public.txt")).unwrap(), b"public");
+}
+
+#[test]
+fn alternate_mount_listing_uses_its_request_prefix() {
+    let root = Root::new("alternate-prefix");
+    root.write("dir/space name.txt", b"hello");
+    let endpoint = FileEndpoint::new(&root.0);
+    let request = Request::new(Verb::Source, Iri::parse("urn:other:dir").unwrap())
+        .with_arg("as", ArgRef::Inline(b"text/uri-list".to_vec()));
+    let mut bindings = Bindings::new();
+    bindings.insert("path", "dir");
+    let cap = Capability::root();
+    let result =
+        block_on(endpoint.invoke(&Invocation::detached(&request, &bindings, &cap))).unwrap();
+    assert_eq!(result.bytes, b"urn:other:dir/space%20name.txt");
+}
+
+#[test]
+fn encoded_scope_can_name_a_space_without_changing_literal_percent_scopes() {
+    let root = Root::new("encoded-scope");
+    root.write("space name.txt", b"space");
+    root.write("space%20name.txt", b"percent");
+    let endpoint = FileEndpoint::new(&root.0);
+    let encoded = Capability::scoped(["urn:cap:fs:read::encoded:space%20name.txt"]);
+    assert_eq!(
+        source(&endpoint, "space%20name.txt", &encoded).unwrap().1,
+        "space"
+    );
+    assert!(source(&endpoint, "space%2520name.txt", &encoded).is_err());
+    let legacy = Capability::scoped(["urn:cap:fs:read:space%20name.txt"]);
+    assert_eq!(
+        source(&endpoint, "space%2520name.txt", &legacy).unwrap().1,
+        "percent"
+    );
+    assert!(source(&endpoint, "space%20name.txt", &legacy).is_err());
+}
+
+#[test]
+fn read_only_mount_refuses_mutations_and_describes_only_reads() {
+    let root = Root::new("read-only");
+    root.write("file.txt", b"original");
+    let ep = FileEndpoint::new(&root.0).read_only();
+    assert_eq!(
+        source(&ep, "file.txt", &Capability::root()).unwrap().1,
+        "original"
+    );
+    for verb in [Verb::Sink, Verb::Delete] {
+        let request = Request::new(verb, Iri::parse("urn:file:file.txt").unwrap())
+            .with_arg("content", ArgRef::Inline(b"changed".to_vec()));
+        let mut bindings = Bindings::new();
+        bindings.insert("path", "file.txt");
+        let cap = Capability::root();
+        assert!(matches!(
+            block_on(ep.invoke(&Invocation::detached(&request, &bindings, &cap))),
+            Err(Error::Denied(_))
+        ));
+    }
+    assert_eq!(std::fs::read(root.0.join("file.txt")).unwrap(), b"original");
+    let description = ep.describe();
+    assert!(!description.verbs.contains(&Verb::Sink));
+    assert!(!description.verbs.contains(&Verb::Delete));
+    assert!(description
+        .actions
+        .iter()
+        .all(|a| !matches!(a.verb, Verb::Sink | Verb::Delete)));
+}
+
+#[test]
+fn encoded_deny_takes_precedence_and_malformed_encoding_grants_nothing() {
+    let root = Root::new("encoded-deny");
+    root.write("space name.txt", b"secret");
+    let ep = FileEndpoint::new(&root.0);
+    let cap = Capability::scoped([
+        "urn:cap:fs:read:.",
+        "urn:cap:fs:read:-:encoded:space%20name.txt",
+    ]);
+    assert!(matches!(
+        source(&ep, "space%20name.txt", &cap),
+        Err(Error::Denied(_))
+    ));
+    let bad = Capability::scoped(["urn:cap:fs:read::encoded:space%2Gname.txt"]);
+    assert!(matches!(
+        source(&ep, "space%20name.txt", &bad),
+        Err(Error::Denied(_))
+    ));
+}
+
+#[test]
+fn a_malformed_encoded_deny_refuses_everything_it_could_have_named() {
+    let root = Root::new("malformed-deny");
+    root.write("space name.txt", b"secret");
+    root.write("other.txt", b"other");
+    let ep = FileEndpoint::new(&root.0);
+    for deny in [
+        "urn:cap:fs:read:-:encoded:space%2Gname.txt",
+        "urn:cap:fs:read:-:encoded:space%FFname.txt",
+        "urn:cap:fs:read:-:encoded:space%2",
+    ] {
+        let cap = Capability::scoped(["urn:cap:fs:read:.", deny]);
+        for path in ["space%20name.txt", "other.txt"] {
+            assert!(
+                matches!(source(&ep, path, &cap), Err(Error::Denied(_))),
+                "{deny} served {path}"
+            );
+        }
+    }
+    // A malformed deny of another action leaves reads as they were.
+    let cap = Capability::scoped(["urn:cap:fs:read:.", "urn:cap:fs:write:-:encoded:a%2G"]);
+    assert_eq!(source(&ep, "other.txt", &cap).unwrap().1, "other");
+}
+
+#[test]
+fn a_root_uri_listing_needs_a_name_its_children_can_follow() {
+    let root = Root::new("root-prefix");
+    root.write("a b.txt", b"x");
+    let endpoint = FileEndpoint::new(&root.0);
+    let list = |target: &str| {
+        let request = Request::new(Verb::Source, Iri::parse(target).unwrap())
+            .with_arg("as", ArgRef::Inline(b"text/uri-list".to_vec()));
+        let mut bindings = Bindings::new();
+        bindings.insert("path", "");
+        let cap = Capability::root();
+        block_on(endpoint.invoke(&Invocation::detached(&request, &bindings, &cap)))
+            .map(|answer| String::from_utf8(answer.bytes).unwrap())
+    };
+    assert_eq!(list("urn:notes:file:").unwrap(), "urn:notes:file:a%20b.txt");
+    assert_eq!(list("urn:notes/").unwrap(), "urn:notes/a%20b.txt");
+    assert!(list("urn:notes").is_err());
+}
+
+#[test]
+fn alternate_mount_uris_round_trip_and_enforce_scopes_through_kernel() {
+    let root = Root::new("alternate-kernel");
+    root.write("dir/space name.txt", b"hello");
+    root.write("dir/hidden.txt", b"hidden");
+    let space = EndpointSpace::new().bind(
+        UriTemplate::parse("urn:other:{path}").unwrap(),
+        FileEndpoint::new(&root.0),
+    );
+    let kernel = Kernel::new(Arc::new(space));
+    let cap = Capability::scoped(["urn:cap:fs:read:dir", "urn:cap:fs:read:-dir/hidden.txt"]);
+    let list = Request::new(Verb::Source, Iri::parse("urn:other:dir").unwrap())
+        .with_arg("as", ArgRef::Inline(b"text/uri-list".to_vec()));
+    let result = block_on(kernel.issue(list, &cap)).unwrap();
+    assert_eq!(result.bytes, b"urn:other:dir/space%20name.txt");
+    let read = Request::new(
+        Verb::Source,
+        Iri::parse(String::from_utf8(result.bytes).unwrap()).unwrap(),
+    );
+    assert_eq!(block_on(kernel.issue(read, &cap)).unwrap().bytes, b"hello");
+    let denied = Request::new(
+        Verb::Source,
+        Iri::parse("urn:other:dir/hidden.txt").unwrap(),
+    );
+    assert!(block_on(kernel.issue(denied, &cap)).is_err());
+    let encoded = Capability::scoped(["urn:cap:fs:read::encoded:dir/space%20name.txt"]);
+    let read = Request::new(
+        Verb::Source,
+        Iri::parse("urn:other:dir/space%20name.txt").unwrap(),
+    );
+    assert_eq!(
+        block_on(kernel.issue(read, &encoded)).unwrap().bytes,
+        b"hello"
+    );
+}
+
+#[test]
+fn uri_listing_refuses_a_binding_that_is_not_a_target_suffix() {
+    let root = Root::new("suffix");
+    root.write("dir/file.txt", b"content");
+    let endpoint = FileEndpoint::new(&root.0);
+    let request = Request::new(Verb::Source, Iri::parse("urn:other:dir:extra").unwrap())
+        .with_arg("as", ArgRef::Inline(b"text/uri-list".to_vec()));
+    let mut bindings = Bindings::new();
+    bindings.insert("path", "dir");
+    let cap = Capability::root();
+    assert!(block_on(endpoint.invoke(&Invocation::detached(&request, &bindings, &cap))).is_err());
+}
+
+#[test]
+fn encoded_scope_can_name_literal_percent_and_denies_survive_attenuation() {
+    let root = Root::new("encoded-percent");
+    root.write("space%20name.txt", b"percent");
+    root.write("space name.txt", b"space");
+    let endpoint = FileEndpoint::new(&root.0);
+    let cap = Capability::scoped(["urn:cap:fs:read::encoded:space%2520name.txt"]);
+    assert_eq!(
+        source(&endpoint, "space%2520name.txt", &cap).unwrap().1,
+        "percent"
+    );
+    assert!(source(&endpoint, "space%20name.txt", &cap).is_err());
+    let owner = Capability::scoped([
+        "urn:cap:fs:read:.",
+        "urn:cap:fs:read:-:encoded:space%20name.txt",
+    ]);
+    let delegate = owner.attenuate(["urn:cap:fs:read:."]);
+    assert!(source(&endpoint, "space%20name.txt", &delegate).is_err());
 }
