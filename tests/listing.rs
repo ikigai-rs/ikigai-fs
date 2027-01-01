@@ -743,6 +743,49 @@ fn encoded_deny_takes_precedence_and_malformed_encoding_grants_nothing() {
 }
 
 #[test]
+fn a_malformed_encoded_deny_refuses_everything_it_could_have_named() {
+    let root = Root::new("malformed-deny");
+    root.write("space name.txt", b"secret");
+    root.write("other.txt", b"other");
+    let ep = FileEndpoint::new(&root.0);
+    for deny in [
+        "urn:cap:fs:read:-:encoded:space%2Gname.txt",
+        "urn:cap:fs:read:-:encoded:space%FFname.txt",
+        "urn:cap:fs:read:-:encoded:space%2",
+    ] {
+        let cap = Capability::scoped(["urn:cap:fs:read:.", deny]);
+        for path in ["space%20name.txt", "other.txt"] {
+            assert!(
+                matches!(source(&ep, path, &cap), Err(Error::Denied(_))),
+                "{deny} served {path}"
+            );
+        }
+    }
+    // A malformed deny of another action leaves reads as they were.
+    let cap = Capability::scoped(["urn:cap:fs:read:.", "urn:cap:fs:write:-:encoded:a%2G"]);
+    assert_eq!(source(&ep, "other.txt", &cap).unwrap().1, "other");
+}
+
+#[test]
+fn a_root_uri_listing_needs_a_name_its_children_can_follow() {
+    let root = Root::new("root-prefix");
+    root.write("a b.txt", b"x");
+    let endpoint = FileEndpoint::new(&root.0);
+    let list = |target: &str| {
+        let request = Request::new(Verb::Source, Iri::parse(target).unwrap())
+            .with_arg("as", ArgRef::Inline(b"text/uri-list".to_vec()));
+        let mut bindings = Bindings::new();
+        bindings.insert("path", "");
+        let cap = Capability::root();
+        block_on(endpoint.invoke(&Invocation::detached(&request, &bindings, &cap)))
+            .map(|answer| String::from_utf8(answer.bytes).unwrap())
+    };
+    assert_eq!(list("urn:notes:file:").unwrap(), "urn:notes:file:a%20b.txt");
+    assert_eq!(list("urn:notes/").unwrap(), "urn:notes/a%20b.txt");
+    assert!(list("urn:notes").is_err());
+}
+
+#[test]
 fn alternate_mount_uris_round_trip_and_enforce_scopes_through_kernel() {
     let root = Root::new("alternate-kernel");
     root.write("dir/space name.txt", b"hello");

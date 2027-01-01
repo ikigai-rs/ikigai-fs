@@ -59,7 +59,8 @@
 //!
 //! A tagged scope path, such as `urn:cap:fs:read::encoded:my%20notes.txt`,
 //! decodes percent-encoded UTF-8. Put a deny's `-` before the tag. Untagged
-//! paths remain literal, including percent signs. Malformed tagged paths are ignored.
+//! paths remain literal, including percent signs. A malformed
+//! tagged grant is ignored; a malformed tagged deny refuses its action on every path.
 //!
 //! A scope's path is normalized first (`.`, repeated and trailing `/` dropped).
 //!
@@ -520,6 +521,11 @@ impl FileEndpoint {
                 .strip_suffix(&encode_file_path(&names.join("/")))
                 .ok_or_else(|| deny("directory request does not end with its path binding"))?;
             let path = names.join("/");
+            if path.is_empty() && !parent.ends_with([':', '/']) {
+                return Err(deny(
+                    "the root's request must end with `:` or `/` for its children to have names",
+                ));
+            }
             listed = listed
                 .into_iter()
                 .map(|child| {
@@ -1381,7 +1387,16 @@ impl Acl {
                 let decoded;
                 let dir = if let Some(encoded) = dir.strip_prefix(":encoded:") {
                     let Ok(value) = decode_file_path(encoded) else {
-                        continue;
+                        if rule_allows {
+                            continue;
+                        }
+                        // A deny that cannot be read protects a file this code cannot
+                        // name, so the action is refused everywhere: skipping it would
+                        // serve the very file it was written to hide.
+                        return Acl {
+                            root: false,
+                            rules: Vec::new(),
+                        };
                     };
                     decoded = value;
                     decoded.as_str()

@@ -76,7 +76,9 @@ To name a path containing a space, use the tagged, percent-encoded spelling:
 colon; a deny places `-` before the tag, as in
 `urn:cap:fs:read:-:encoded:reports/my%20notes.txt`. This also works for write,
 delete, and absolute paths. Encode UTF-8 bytes with `%HH`; encode a literal percent
-as `%25`. Malformed escapes or non-UTF-8 encoded paths grant nothing. The old,
+as `%25`. A grant with a malformed escape or a non-UTF-8 path grants nothing. A deny
+with one refuses its action on every path, because the file it was written to hide
+cannot be known. The old,
 untagged spelling remains literal: `urn:cap:fs:read:my%20notes.txt` still names
 the file containing the literal characters `%20`. Both spellings use the same
 path matching and deny precedence.
@@ -153,7 +155,8 @@ source urn:file:searches as=text/uri-list .. ( urn:iki:fn:compose | urn:sparql:s
 
 For a host binding `FileEndpoint` under another prefix, URI lists use the request's
 own prefix. Bind a template ending in `{path}` (for example `urn:host:files:{path}`);
-a URI-list request whose path binding is not a suffix of its target is refused.
+a URI-list request whose path binding is not a suffix of its target is refused, and
+so is one for the root at a name that does not end with `:` or `/`.
 
 `compose` sources each URI as query text, which the next stage runs. A listing of
 `caching.rq` and `rss.rq` becomes `urn:file:searches/caching.rq` and
